@@ -8,10 +8,10 @@
 #include <assert.h>
 #include <strings.h>
 #include <arpa/inet.h>
-
+#include "../inc/HttpRequest.h"
+#include "../inc/HttpResponse.h"
 #define SERVER_PORT 8080
 
-int read_http_requests(int fd, char* buffer, size_t buffer_size);
 int
 main(int argc, char* argv[])
 {
@@ -46,17 +46,12 @@ main(int argc, char* argv[])
                 inet_ntop(AF_INET, &cliaddr.sin_addr, ip, sizeof(ip)),
                 ntohs(cliaddr.sin_port));
         read_http_requests(connfd, request, sizeof(request));
-        printf("[ISTEK]:\n%s", request);
+        HttpRequest req = {0};
+        http_request_parse(request, &req);
+        http_request_print(&req);
+        
+        http_response_send(connfd, &req, "www");
 
-        const char *resp =
-            "HTTP/1.1 200 OK\r\n"
-            "Content-Type: text/html; charset=utf-8\r\n"
-            "Content-Length: 25\r\n"
-            "Connection: close\r\n"
-            "\r\n"
-            "<h1>Calisiyor musun?</h1>";
-        write(connfd, resp, strlen(resp));
-        printf("Response yollandi");
         close(connfd);
     }
 
@@ -64,29 +59,3 @@ main(int argc, char* argv[])
 }
 
 
-int 
-read_http_requests(int fd, char* buffer, size_t buffer_size){
-    size_t total = 0;
-
-    while(total < buffer_size - 1){
-        ssize_t n = read(fd, buffer + total, (buffer_size - 1) - total);
-        if(n < 0){
-            perror("read error");
-            return EXIT_FAILURE;
-        }
-        if(n == 0){
-            //hatali
-            //break;
-            return -1;
-        }
-
-        total += (size_t) n;
-        buffer[total] = (char)0;
-    
-        if(strstr(buffer, "\r\n\r\n") != NULL){
-            return 0;
-        }
-    }
-
-    return -1;
-}

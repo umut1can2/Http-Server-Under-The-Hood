@@ -1,0 +1,118 @@
+#include "../inc/HttpResponse.h"
+#include <stdio.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+
+/*
+ * Su anlik sadece http hata durumlarini yazdirmak icin kulaniliyor.
+ * enum HTTP_STATUS_CODE olusturulup tekrar modifiye edilecek.
+ * */
+static void
+send_status_resp(int fd, int status_code, const char* status_text, 
+        const char* extra_header, const char* body)
+{
+    char header[512];
+    size_t body_length = strlen(body);
+
+    int header_len = snprintf(header, sizeof(header),
+            "HTTP/1.1 %d %s\r\n"
+            "Content-Type: text/html; charset=utf-8\r\n"
+            "%s"
+            "Content-Length: %zu\r\n"
+            "Connection: close\r\n"
+            "\r\n",
+            status_code, status_text,      
+            extra_header ? extra_header : "", body_length
+            );
+
+    write(fd, header, (size_t)header_len);
+    write(fd, body, body_length);
+}
+
+/* strrchr ile dosyanin sonundaki '.' tespit edip, dosyanin tipini ogrenip
+ * ilgili mime-type a donusturume islemi
+ * */
+static const char*
+get_mime_type(const char* path)
+{
+    const char* e = strrchr(path, '.');
+    if(!e) return "application/octet-stream";
+    if(strcmp(e, ".html") == 0) return "text/html; charset=utf-8";
+    if(strcmp(e, ".css") == 0) return "text/css; charset=utf-8";
+    if(strcmp(e, ".js") == 0) return "application/javascript; charset=utf-8";
+    if(strcmp(e, ".png") == 0) return "image/png";
+    if(strcmp(e, ".jpg") == 0 || strcmp(e, ".jpeg") == 0) return "image/jpeg";
+    return "application/octet-stream";
+}
+
+
+void
+http_response_send(int fd, const HttpRequest *req, const char *www_dir)
+{
+    /* harici metodu engelle */
+    if(req->method != HTTP_GET && req->method != HTTP_HEAD)
+    {
+        send_status_resp(fd, 405, "Method not Allowed", NULL,  
+                "<h3>405 Method Not Allowed!</h3>");
+        return;
+    }
+    /* izin verilen  www disinda bir klasore erisimi engelle */
+    if(req->path[0] != '/' || strstr(req->path, "..") != NULL)
+    {
+        send_status_resp(fd, 403, "Forbidden",NULL,"<h3>403 Forbidden!</h3>");
+        return;
+    }
+    
+    /* aldigimizdosyayi kendi acik klasorumuz uzerinde tekrar dogru path i olusturuyoruz */
+    char path[2048];
+    if(strcmp(req->path, "/") == 0){
+        snprintf(path, sizeof(path), "%s/index.html", www_dir);
+    }else{
+        snprintf(path, sizeof(path), "%s%s", www_dir, req->path);
+    }
+    
+    
+    /* dosyanin varligini kontrol edip, okunulabilir olmasini kontrol ediyoruz.. */
+    struct stat st;
+    if(stat(path, &st) < 0 || !S_ISREG(st.st_mode))
+    {
+        send_status_resp(fd, 404, "NOT FOUND", NULL, "<h3>404 Not found!</h3>");
+        return;
+    }
+    
+    FILE* fp = fopen(path, "rb");
+
+    if(!fp)
+    {
+        send_status_resp(fd, 403, "Forbidden",NULL, "<h3>403</h3>");
+        return;
+    }
+    
+    /* hicbir hata yoksa header olusturup dosyayi chunklar halinde gondermeye basliyoruz.*/
+    char header[512];
+    int header_len = snprintf(header, sizeof(header),
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Type: %s\r\n"
+            "Content-Length: %lld\r\n"
+            "Connection: close\r\n"
+            "\r\n",
+            get_mime_type(path), (long long)st.st_size);
+    
+    write(fd, header, (size_t)header_len);
+    
+
+    if(req->method == HTTP_GET)
+    {
+        /* ramin sismemesi icin veriyi blok blok gonderiyoruz..*/
+        char buffer[4096];
+        size_t n;
+        while((n = fread(buffer, 1, sizeof(buffer), fp)) > 0){
+            write(fd, buffer, n);        
+        }
+    }
+
+    fclose(fp);
+}
+
