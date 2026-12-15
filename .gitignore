@@ -1,2 +1,7 @@
+build/
 *.o
 *.out
+
+http_server
+server
+

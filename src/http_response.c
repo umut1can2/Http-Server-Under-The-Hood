@@ -1,4 +1,5 @@
 #include "../inc/HttpResponse.h"
+#include <stddef.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -10,25 +11,38 @@
  * enum HTTP_STATUS_CODE olusturulup tekrar modifiye edilecek.
  * */
 static void
-send_status_resp(int fd, int status_code, const char* status_text, 
-        const char* extra_header, const char* body)
+send_status_resp(int fd, int status_code, const char* status_text, const char* mime_type,
+        const char* extra_header,const char* body, size_t body_length)
 {
-    char header[512];
-    size_t body_length = strlen(body);
+    
+    if(body != NULL && body_length == 0){
+        body_length = strlen(body);
+    }
 
+    char header[512];
     int header_len = snprintf(header, sizeof(header),
             "HTTP/1.1 %d %s\r\n"
-            "Content-Type: text/html; charset=utf-8\r\n"
+            "Content-Type: %s;\r\n"
             "%s"
             "Content-Length: %zu\r\n"
             "Connection: close\r\n"
             "\r\n",
-            status_code, status_text,      
+            status_code, status_text, mime_type,
             extra_header ? extra_header : "", body_length
             );
+    
+    /* buffer can be owerfloed, so we gonna check */
+    if(header_len <0 || (size_t)header_len >= sizeof(header))
+    {
+        return;
+    }
 
     write(fd, header, (size_t)header_len);
-    write(fd, body, body_length);
+
+    if(body != NULL && body_length > 0)
+    {    
+        write(fd, body, body_length); 
+    }
 }
 
 /* strrchr ile dosyanin sonundaki '.' tespit edip, dosyanin tipini ogrenip
@@ -54,14 +68,14 @@ http_response_send(int fd, const HttpRequest *req, const char *www_dir)
     /* harici metodu engelle */
     if(req->method != HTTP_GET && req->method != HTTP_HEAD)
     {
-        send_status_resp(fd, 405, "Method not Allowed", NULL,  
-                "<h3>405 Method Not Allowed!</h3>");
+        send_status_resp(fd, HTTP_METHOD_NOT_ALLOWED, "Method not Allowed", MIME_HTML , NULL,  
+                "<h3>405 Method Not Allowed!</h3>", 0);
         return;
     }
     /* izin verilen  www disinda bir klasore erisimi engelle */
     if(req->path[0] != '/' || strstr(req->path, "..") != NULL)
     {
-        send_status_resp(fd, 403, "Forbidden",NULL,"<h3>403 Forbidden!</h3>");
+        send_status_resp(fd, 403, "Forbidden", MIME_HTML, NULL,"<h3>403 Forbidden!</h3>", 0);
         return;
     }
     
@@ -78,7 +92,7 @@ http_response_send(int fd, const HttpRequest *req, const char *www_dir)
     struct stat st;
     if(stat(path, &st) < 0 || !S_ISREG(st.st_mode))
     {
-        send_status_resp(fd, 404, "NOT FOUND", NULL, "<h3>404 Not found!</h3>");
+        send_status_resp(fd, 404, "NOT FOUND", MIME_HTML, NULL, "<h3>404 Not found!</h3>", 0);
         return;
     }
     
@@ -86,22 +100,13 @@ http_response_send(int fd, const HttpRequest *req, const char *www_dir)
 
     if(!fp)
     {
-        send_status_resp(fd, 403, "Forbidden",NULL, "<h3>403</h3>");
+        send_status_resp(fd, 403, "Forbidden", MIME_HTML ,NULL, "<h3>403</h3>", 0);
         return;
     }
     
     /* hicbir hata yoksa header olusturup dosyayi chunklar halinde gondermeye basliyoruz.*/
-    char header[512];
-    int header_len = snprintf(header, sizeof(header),
-            "HTTP/1.1 200 OK\r\n"
-            "Content-Type: %s\r\n"
-            "Content-Length: %lld\r\n"
-            "Connection: close\r\n"
-            "\r\n",
-            get_mime_type(path), (long long)st.st_size);
     
-    write(fd, header, (size_t)header_len);
-    
+    send_status_resp(fd, HTTP_OK, "OK", get_mime_type(path), NULL, NULL, (size_t)st.st_size);
 
     if(req->method == HTTP_GET)
     {

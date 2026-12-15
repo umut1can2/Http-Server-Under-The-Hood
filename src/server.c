@@ -13,7 +13,7 @@
 #define SERVER_PORT 8080
 
 int
-main(int argc, char* argv[])
+main(void)
 {
     
     int listenfd, connfd;
