@@ -4,75 +4,83 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "../inc/Client.h"
+#include <fcntl.h>
 
-static void
-send_status_resp(int fd, int status_code, const char* status_text, const char* mime_type,
-        const char* extra_header,const char* body, size_t body_length)
+/**
+ * Yanit basligini formatlar ve write_buffer alanina yazar, bu yonden kolaylik sagliyor.
+ * Kucuk hatalar icin(404....) kisa bodyler ile write_buffer alanina yazabilir.
+ * Body yollanma islemleri -> /src/client.c->client_handle_write ile yapilamli
+ * aksi taktirde boyut kontrolu ile client closed moda sokulup return edilir.
+ */
+void
+prepare_status_response(Client* client, int status_code, const char* status_text,
+                                    const char* mime_type, const char *extra_header,
+                                    const char* body, size_t body_length)
 {
-    
-    if(body != NULL && body_length == 0){
+    if(body != NULL && body_length ==0){
         body_length = strlen(body);
     }
-
-    char header[512];
-    int header_len = snprintf(header, sizeof(header),
+    
+    /* header'i write_buffer alanina yaziyor. */
+    int n = snprintf(client->write_buffer, sizeof(client->write_buffer),
             "HTTP/1.1 %d %s\r\n"
-            "Content-Type: %s\r\n"
+            "Content-type: %s\r\n"
             "%s"
             "Content-Length: %zu\r\n"
             "Connection: close\r\n"
-            "\r\n",
-            status_code, status_text, mime_type,
-            extra_header ? extra_header : "", body_length
+            "\r\n"
+            "%s",
+            status_code, status_text,
+            mime_type ? mime_type : MIME_BIN,
+            extra_header ? extra_header : "",
+            body_length,
+            body ? body : ""
             );
-    
-    /* buffer can be owerfloed, so we gonna check */
-    if(header_len <0 || (size_t)header_len >= sizeof(header))
-    {
+
+    if(n < 0 || (size_t)n>= sizeof(client->write_buffer)){
+        client->state = CLIENT_STATE_CLOSED;
         return;
     }
 
-    write(fd, header, (size_t)header_len);
-
-    if(body != NULL && body_length > 0)
-    {    
-        write(fd, body, body_length); 
-    }
+    client->write_len = n;
+    client->write_current = 0;
+    client->file_fd = -1;
+    client->state = CLIENT_STATE_WRITING_HEADER; /* Client'i HEADER yazma moduna sokuyoruz. */
 }
 
 
-
 __attribute__((unused)) static inline void
-send_400_bad_request(int fd)
+prepare_400_bad_request(Client* c)
 {
-    send_status_resp(fd, HTTP_BAD_REQUEST, "Bad Request", MIME_HTML, NULL, "<h3>Bad Request</h3>", 0);
+    prepare_status_response(c, HTTP_BAD_REQUEST, "Bad Request", MIME_HTML, NULL, "<h3>Bad Request</h3>", 0);
 }
 
 __attribute__((unused)) static inline void
-send_401_unauthorized(int fd)
+prepare_401_unauthorized(Client* c)
 {
-    send_status_resp(fd, HTTP_UNAUTHORIZED, "Unauthorized", MIME_HTML, NULL, "<h3>Unauthorized</h3>", 0);
+    prepare_status_response(c, HTTP_UNAUTHORIZED, "Unauthorized", MIME_HTML, NULL, "<h3>Unauthorized</h3>", 0);
 }
 
 
 static inline void
-send_403_forbidden(int fd)
+prepare_403_forbidden(Client* c)
 {
-    send_status_resp(fd, 403, "Forbidden", MIME_HTML, NULL,
+    prepare_status_response(c, 403, "Forbidden", MIME_HTML, NULL,
                          "<h3>403 Forbidden</h3>", 0);
 }
 
 static inline void
-send_404_not_found(int fd)
+prepare_404_not_found(Client* c)
 {
-    send_status_resp(fd, 404, "Not Found", MIME_HTML, NULL,
+    prepare_status_response(c, 404, "Not Found", MIME_HTML, NULL,
                          "<h3>404 Not Found</h3>", 0);
 }
 
 static inline void
-send_405_method_not_allowed(int fd)
+prepare_405_method_not_allowed(Client* c)
 {
-    send_status_resp(fd, 405, "Method Not Allowed", MIME_HTML,
+    prepare_status_response(c, 405, "Method Not Allowed", MIME_HTML,
                          "Allow: GET, HEAD\r\n",
                          "<h3>405 Method Not Allowed</h3>", 0);
 }
@@ -95,62 +103,62 @@ get_mime_type(const char* path)
     return "application/octet-stream";
 }
 
-
 void
-http_response_send(int fd, const HttpRequest *req, const char *www_dir)
+http_response_prepare(Client* client, const char *www_dir)
 {
-    /* harici metodu engelle */
-    if(req->method != HTTP_GET && req->method != HTTP_HEAD)
-    {
-        send_405_method_not_allowed(fd);
+    /* metod kontrolu get ve head 
+     * web sayfasi statik oldugu icin RCF dokumanlarinda belirtildigi gibi.
+     * sadece get ve head metodlarina izin verilior
+     * */
+    if(client->request.method != HTTP_GET && client->request.method != HTTP_HEAD){
+        prepare_405_method_not_allowed(client);
         return;
     }
-    /* izin verilen  www disinda bir klasore erisimi engelle */
-    if(req->path[0] != '/' || strstr(req->path, "..") != NULL)
-    {
-        send_403_forbidden(fd);
+
+    /* yasakli path(../) gibi erisimleri engelle */
+    if(client->request.path[0] != '/' || strstr(client->request.path, "..") != NULL){
+        prepare_403_forbidden(client);
         return;
     }
-    
-    /* aldigimizdosyayi kendi acik klasorumuz uzerinde tekrar dogru path i olusturuyoruz */
-    char path[2048];
-    if(strcmp(req->path, "/") == 0){
+
+    /* request ile gelen istek dosyanin 'path' string'inin olusturulmasi */
+    char path[1024];
+    if(strcmp(client->request.path, "/") == 0){
+        /* '/' icin kok dosyaya yolla */ 
         snprintf(path, sizeof(path), "%s/index.html", www_dir);
     }else{
-        snprintf(path, sizeof(path), "%s%s", www_dir, req->path);
+        snprintf(path, sizeof(path), "%s%s", www_dir, client->request.path);
     }
-    
-    
-    /* dosyanin varligini kontrol edip, okunulabilir olmasini kontrol ediyoruz.. */
+
+    /* request ile istenilen dosyanin ilgili 'dir' altinda mevcut olip olmadiginin kontrolu */
     struct stat st;
-    if(stat(path, &st) < 0 || !S_ISREG(st.st_mode))
-    {
-        send_404_not_found(fd);
+    if(stat(path, &st) < 0 || !S_ISREG(st.st_mode)){
+        prepare_404_not_found(client);
         return;
     }
-    
-    FILE* fp = fopen(path, "rb");
 
-    if(!fp)
-    {
-        send_403_forbidden(fd);
+    /* dosyanin acilmasi -> O_RDONLY ile minimum izin */
+    int file_fd = open(path, O_RDONLY);
+    if(file_fd < 0) {
+        prepare_403_forbidden(client);
+    }
+    
+    /* client'a gerekli bilgilerin doldurulup state machine de bir adim ileri gidilmesi */
+    prepare_status_response(client, HTTP_OK, "OK", get_mime_type(path),
+                            NULL, NULL, (size_t)st.st_size);
+
+    /* prepare_status_response sonrasi overflow kontrlu */
+    if(client->state == CLIENT_STATE_CLOSED){
+        close(file_fd);
         return;
     }
-    
-    /* hicbir hata yoksa header olusturup dosyayi chunklar halinde gondermeye basliyoruz.*/
-    
-    send_status_resp(fd, HTTP_OK, "OK", get_mime_type(path), NULL, NULL, (size_t)st.st_size);
 
-    if(req->method == HTTP_GET)
-    {
-        /* ramin sismemesi icin veriyi blok blok gonderiyoruz..*/
-        char buffer[4096];
-        size_t n;
-        while((n = fread(buffer, 1, sizeof(buffer), fp)) > 0){
-            write(fd, buffer, n);        
-        }
+    /* sadece get istegi ile body yollanacak eger istek head ise body gonderilmeyecek. */
+    if(client->request.method == HTTP_GET){
+        client->file_fd = file_fd;
+    }else{
+        close(file_fd);
+        client->file_fd = -1;
     }
-
-    fclose(fp);
 }
 
